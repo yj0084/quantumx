@@ -162,6 +162,14 @@ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#0d1
 .rec-item .rk{font-size:10.5px;color:var(--dim2);letter-spacing:.4px}
 .rec-item .rnm{font-size:14px;font-weight:800;margin-top:3px}
 .rec-item .rsc{font-size:11.5px;color:var(--dim);margin-top:5px;font-variant-numeric:tabular-nums}
+.rec-meta{font-size:11.5px;color:var(--dim);margin-top:6px;line-height:1.6}
+.ev{margin:9px 0 0;padding:0;list-style:none;font-size:11.5px;color:#c2d1e5;line-height:1.55}
+.ev li{padding-left:14px;position:relative;margin-top:3px}
+.ev li:before{content:"▸";position:absolute;left:0;color:var(--acc)}
+.ev li.risk:before{content:"⚠";color:var(--warn);font-size:10px}
+.gradeinfo{font-size:11.5px;color:var(--dim);margin-top:8px;line-height:1.6}
+.defs{font-size:11px;color:var(--dim2);margin-top:8px;line-height:1.6}
+.defs b{color:#b9c8dc}
 .disc{font-size:11px;color:var(--dim2);line-height:1.6;margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
 .err{background:#221114;border:1px solid #4a2226;color:#ffb8bc;border-radius:12px;padding:12px;font-size:12.5px}
 .err b{display:block;margin-bottom:3px;color:#ffd0d2}
@@ -341,19 +349,47 @@ $("#recbtn").addEventListener("click",function(){
   var box=$("#recbox"), btn=this;
   btn.disabled=true;
   box.innerHTML='<div class="card skel" style="margin-top:10px"><span class="spin"></span>추천 후보 6종목을 계산하는 중… (20~40초)</div>';
-  fetch("/recommend").then(function(r){return r.json();}).then(function(arr){
+  fetch("/recommend").then(function(r){return r.json();}).then(function(data){
     btn.disabled=false;
-    if(!Array.isArray(arr)||!arr.length){box.innerHTML='<div class="err" style="margin-top:10px">추천 결과를 받지 못했습니다.</div>';return;}
-    var h='<div class="sec-h">오늘의 추천 TOP '+arr.length+'</div><div class="rec">';
+    var arr=Array.isArray(data)?data:((data&&data.items)||[]);
+    if(!arr.length){box.innerHTML='<div class="err" style="margin-top:10px">추천 결과를 받지 못했습니다.</div>';return;}
+    var h='<div class="sec-h">오늘의 추천 TOP '+arr.length+'</div>';
+    if(!Array.isArray(data)){
+      var cand=(data["후보"]||[]).map(function(c){return esc(c.name)+"("+esc(c.code)+")";}).join(" · ");
+      h+='<div class="rec-meta">'+esc(data["기준"]||"")+(cand?'<br>후보 6종목: '+cand:'')+'</div>';
+    }
+    h+='<div class="rec">';
     arr.forEach(function(it,i){
-      var nm=NAMES[it.code]||it.code;
+      var nm=it.name||NAMES[it.code]||it.code;
+      var ev=(it.evidence||[]).map(function(e){
+        return '<li><b>'+esc(e["축"])+'</b> '+esc(e["수치"])+' · '+esc(e["판정"]||e["해석"]||"")+
+          ' <span class="mut">(축 '+num(e["축점수"],0)+'점, 기여 '+(e["기여도"]>0?"+":"")+num(e["기여도"],1)+'점)</span></li>';
+      }).join("");
+      if(it.risk){
+        ev+='<li class="risk">리스크: <b>'+esc(it.risk["축"])+'</b> '+esc(it.risk["수치"])+' · '+
+          esc(it.risk["판정"]||it.risk["해석"]||"")+'</li>';
+      }
       h+='<button type="button" class="rec-item" data-code="'+esc(it.code)+'">'+
-         '<div class="rk">'+(i+1)+'위 · '+esc(it.code)+'</div>'+
+         '<div class="rk">'+(i+1)+'위 · '+esc(it.code)+(it.base_date?' · 기준일 '+esc(it.base_date):'')+'</div>'+
          '<div class="rnm">'+esc(nm)+'</div>'+
-         '<div class="rsc">매집점수 <b>'+num(it.score)+'</b> · 상승확률 '+num(it.rise_prob)+'</div>'+
-         '<div class="rsc">'+esc(it.signal||"")+' · '+num(it.data_points,0)+'거래일</div></button>';
+         (it.total_score!=null
+           ? '<div class="rsc">종합점수 <b>'+num(it.total_score,1)+'</b> · '+esc(it.grade||"")+
+             (it.grade_label?' ('+esc(it.grade_label)+')':'')+
+             (it.price!=null?' · '+price(it.price,"KRW"):'')+
+             (it.change_pct!=null?' <span class="'+cls(it.change_pct)+'">'+pct(it.change_pct)+'</span>':'')+'</div>'
+           : '')+
+         '<div class="rsc">매집점수 '+num(it.score)+' · 상승확률 '+num(it.rise_prob)+'%</div>'+
+         '<div class="rsc">'+esc(it.signal||"")+' <span class="mut">(이평선 교차 신호)</span> · '+num(it.data_points,0)+'거래일</div>'+
+         (ev?'<ul class="ev">'+ev+'</ul>':'')+
+         '</button>';
     });
     h+='</div>';
+    if(!Array.isArray(data)&&data["점수정의"]){
+      var dd=data["점수정의"];
+      h+='<div class="defs">'+Object.keys(dd).map(function(k){
+        return '<b>'+esc(k)+'</b> '+esc(dd[k]);}).join('<br>')+
+        (data["면책"]?'<br>'+esc(data["면책"]):'')+'</div>';
+    }
     box.innerHTML=h;
     Array.prototype.forEach.call(box.querySelectorAll(".rec-item"),function(b){
       b.addEventListener("click",function(){lookup(b.getAttribute("data-code"));});
@@ -395,11 +431,19 @@ function render(d,ms){
      '<div class="hero-top"><div style="min-width:0">'+
        '<div class="nm">'+esc(d["종목명"])+'<span class="code">'+esc(codeTxt)+(d["시장"]==="US"?"미국":"한국")+'</span></div>'+
        '<div class="dt">기준일 '+esc(d["기준일"]||"-")+' · '+num(d["데이터일수"],0)+'거래일</div>'+
-       '<div class="px">'+price(d["현재가"],cur)+'</div>'+
+       '<div class="px">'+price(d["현재가"],cur)+
+       (d["전일대비_pct"]!=null?'<small class="'+cls(d["전일대비_pct"])+'">전일 대비 '+pct(d["전일대비_pct"])+'</small>':'')+'</div>'+
      '</div>'+
      '<div class="scorebox"><div class="ring" style="--p:'+Math.max(0,Math.min(100,sc))+'"><b>'+num(sc,1)+'</b></div><span>종합점수 /100</span></div>'+
      '</div>'+
      '<div><span class="badge" style="--gc:'+gc+';background:'+gc+'">'+esc(g)+(d["종합등급_한글"]?' · '+esc(d["종합등급_한글"]):'')+'</span></div>'+
+     '<div class="gradeinfo">등급 구간: 75↑ STRONG_BUY · 62↑ ADD · 45↑ HOLD · 32↑ REDUCE · 32↓ SELL'+
+       (d["다음등급"]?'<br>다음 등급 '+esc(d["다음등급"]["등급"])+'('+esc(d["다음등급"]["한글"])+')까지 '+
+         num(d["다음등급"]["필요점수"],1)+'점 남음':' · 최고 등급 구간')+
+       '<br>기준일 '+esc(d["기준일"]||"-")+' · '+
+       esc(d["면책"]||"과거 시세·수급 기반 기술적 계산이며 투자자문이 아닙니다.")+'</div>'+
+     (d["점수정의"]?'<div class="defs"><b>종합점수</b> '+esc(d["점수정의"]["종합점수"]||"")+
+       '<br><b>축 점수</b> '+esc(d["점수정의"]["축 점수"]||"")+'</div>':'')+
      '<div class="oneline">'+esc(d["한줄요약"]||"")+'</div>'+
      '<div class="tools"><button type="button" class="mini-btn" id="cp">📋 요약 복사</button>'+
        '<span class="mini-btn" style="cursor:default;color:#7f8da1">계산 '+(ms?(ms/1000).toFixed(1)+"초":"-")+'</span></div>'+
@@ -544,7 +588,8 @@ function render(d,ms){
         crow.push(["의견 분포",dp]);
       }
       rsec+='<div class="card">'+(crow.length?kv(crow):'<div class="note">컨센서스 수치가 없습니다.</div>')+
-        (cons["기준"]?'<div class="note" style="margin-top:7px">'+esc(cons["기준"])+'</div>':'')+'</div>';
+        (cons["기준"]?'<div class="note" style="margin-top:7px">'+esc(cons["기준"])+'</div>':'')+
+        (d["컨센서스_해설"]?'<div class="note" style="margin-top:7px;color:#c8b28a">'+esc(d["컨센서스_해설"])+'</div>':'')+'</div>';
     }
     if(reps.length){
       rsec+='<div>'+reps.map(function(r){

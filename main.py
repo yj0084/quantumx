@@ -633,21 +633,149 @@ def investor_summary(code):
 # ⭐ 추천 종목 (상위 점수 TOP3)
 # ==========================
 RECOMMEND_CANDIDATES = ["005930", "000270", "035720", "373220", "068270", "042660"]
+_CODE_TO_NAME = {v: k for k, v in KOR_MAP.items()}
+_NAME_CACHE = {}
+
+SCORE_DEFINITIONS = {
+    "종합점수": "5대 축(매집 25%·수급 25%·모멘텀 20%·RSI 15%·이평선 15%)의 가중평균(0~100). 등급은 이 점수로 정해집니다.",
+    "매집점수": "최근 5일 가격 변화·MA5/MA20 간격·거래량으로 산출하는 단기 자체 지표(0~100). 종합점수와 별개이며 TOP 3 순위 기준이 아닙니다.",
+    "축 점수": "각 지표 축을 0~100으로 환산한 점수. 50이 중립 기준입니다.",
+    "상승확률": "MA5/MA20 추세와 거래량 변화로 산출한 자체 지표(%)입니다. 특정 기간 뒤 상승할 통계적 확률은 아닙니다.",
+    "매매신호": "MA5가 MA20보다 위면 매수, 아래면 매도로 보는 단순 이평선 교차 신호입니다. 종합등급과 다를 수 있습니다.",
+}
+
+
+def resolve_stock_name(code, fallback=None):
+    """코드만으로 조회했을 때 표시할 종목명을 찾는다. 못 찾으면 fallback/코드를 그대로 쓴다."""
+    code = str(code or "").strip()
+    if not code:
+        return fallback or code
+    if code in _CODE_TO_NAME:
+        return _CODE_TO_NAME[code]
+    if code in _NAME_CACHE:
+        return _NAME_CACHE[code]
+    name = None
+    try:
+        for item in search_stocks(code, limit=10):
+            if str(item.get("code", "")).upper() == code.upper():
+                name = item.get("name")
+                break
+    except Exception:
+        name = None
+    name = name or fallback or code
+    _NAME_CACHE[code] = name
+    return name
+
+
+def _axis_contributions(payload):
+    """축별 점수가 종합점수를 50(중립)에서 얼마나 끌어올렸/내렸는지 계산한다.
+
+    기여도 = (축 점수 - 50) × 유효 가중치. 수급 미제공 등으로 빠진 축은
+    build_report와 같은 방식으로 남은 가중치를 비례 재분배한다.
+    """
+    axes = payload.get("축별해석") or {}
+    used = {k: v for k, v in axes.items() if v.get("점수") is not None}
+    wsum = sum(v.get("가중치_pct") or 0 for v in used.values()) or 1
+    ind = payload.get("지표") or {}
+    short = {
+        "1_매집비_매물대": ("매집비·매물대",
+                        f"매집비 {ind.get('매집비_pct') if ind.get('매집비_pct') is not None else '-'}%"),
+        "2_RSI": ("RSI", f"RSI {ind.get('RSI14') if ind.get('RSI14') is not None else '-'}"),
+        "3_모멘텀": ("모멘텀",
+                   f"5일 {ind.get('ROC5_pct') if ind.get('ROC5_pct') is not None else '-'}% · "
+                   f"20일 {ind.get('ROC20_pct') if ind.get('ROC20_pct') is not None else '-'}%"),
+        "4_수급": ("외국인·기관 수급",
+                 f"20일 합산 비중 {((payload.get('수급') or {}).get('20일') or {}).get('기관외국인_합산_비중_pct', '-')}%" ),
+        "5_이평선": ("이동평균선", f"{ind.get('이평선배열') or '-'}"),
+    }
+    out = []
+    for key, axis in used.items():
+        eff_w = (axis.get("가중치_pct") or 0) / wsum * 100
+        contrib = round((axis["점수"] - 50) * eff_w / 100, 2)
+        label, value = short.get(key, (key, ""))
+        out.append({
+            "축": label,
+            "수치": value,
+            "판정": axis.get("판정"),
+            "축점수": axis.get("점수"),
+            "가중치_pct": round(eff_w, 1),
+            "기여도": contrib,
+            "해석": "강세" if contrib > 0.3 else "약세" if contrib < -0.3 else "중립",
+        })
+    return sorted(out, key=lambda x: abs(x["기여도"]), reverse=True)
+
+
+def _evidence_lines(payload):
+    """TOP 3 카드용 근거 3줄(긍정 기여 큰 순) + 리스크 1줄(가장 큰 반대 요인)."""
+    contribs = _axis_contributions(payload)
+    positives = [c for c in contribs if c["기여도"] > 0]
+    negatives = [c for c in contribs if c["기여도"] < 0]
+    evidence = positives[:3]
+    risk = negatives[0] if negatives else None
+    if len(evidence) < 3:  # 긍정 요인이 모자라면 리스크를 제외한 나머지 요인으로 채운다
+        evidence += [c for c in contribs if c not in evidence and c is not risk][:3 - len(evidence)]
+    return evidence, risk
+
+
+_RECOMMEND_CACHE = {"at": None, "data": None}
+_RECOMMEND_CACHE_TTL = 300
 
 
 def recommend_stocks():
-    results = []
-    for code in RECOMMEND_CANDIDATES:
-        df = get_korea_stock_data(code)
-        results.append({
+    """후보 6종목을 상세 리포트와 같은 종합점수로 평가해 상위 3개를 돌려준다.
+
+    순위 기준은 종합점수 내림차순(동점이면 상승확률 내림차순)이며,
+    카드의 등급·신호는 상세 리포트 등급과 같은 값을 쓴다.
+    """
+    hit = _RECOMMEND_CACHE
+    if hit["data"] and hit["at"] and (datetime.now() - hit["at"]).total_seconds() < _RECOMMEND_CACHE_TTL:
+        return hit["data"]
+
+    def evaluate(code):
+        name = resolve_stock_name(code)
+        payload, status = build_report(code)
+        df = get_stock_data(code)[1]
+        item = {
             "code": code,
+            "name": name,
             "score": calculate_accumulation_score(df),
             "rise_prob": predict_rise_probability(df),
             "signal": get_signal(df),
             "data_points": int(len(df)),
-        })
-    results.sort(key=lambda x: (x["score"], x["rise_prob"]), reverse=True)
-    return results[:3]
+        }
+        if status == 200 and isinstance(payload, dict) and "종합점수" in payload:
+            evidence, risk = _evidence_lines(payload)
+            item.update({
+                "total_score": payload["종합점수"],
+                "grade": payload["종합등급"],
+                "grade_label": payload["종합등급_한글"],
+                "price": payload.get("현재가"),
+                "change_pct": payload.get("전일대비_pct"),
+                "base_date": payload.get("기준일"),
+                "evidence": evidence,
+                "risk": risk,
+            })
+        else:
+            item.update({"total_score": None, "grade": None, "grade_label": None,
+                         "evidence": [], "risk": None,
+                         "error": (payload or {}).get("error", "리포트 계산 실패")})
+        return item
+
+    with ThreadPoolExecutor(max_workers=len(RECOMMEND_CANDIDATES)) as pool:
+        results = list(pool.map(evaluate, RECOMMEND_CANDIDATES))
+    ranked = sorted([r for r in results if r["total_score"] is not None],
+                    key=lambda x: (x["total_score"], x["rise_prob"]), reverse=True)
+    data = {
+        "기준": "후보 6종목 중 종합점수(상세 리포트와 동일 기준) 높은 순 TOP 3. 동점이면 상승확률이 높은 순.",
+        "후보": [{"code": c, "name": resolve_stock_name(c)} for c in RECOMMEND_CANDIDATES],
+        "점수정의": SCORE_DEFINITIONS,
+        "상승확률_단위": "%",
+        "면책": "과거 시세·수급 기반 기술적 계산이며 투자자문이 아닙니다.",
+        "items": ranked[:3],
+        "탈락": ranked[3:],
+    }
+    _RECOMMEND_CACHE.update({"at": datetime.now(), "data": data})
+    return data
 
 
 # ==========================
@@ -1388,6 +1516,10 @@ def build_report(stock_name):
     closes = [float(x) for x in df["close"].tolist()]
     vols = [float(x) if not pd.isna(x) else 0.0 for x in df["volume"].tolist()]
     price = closes[-1]
+    prev_close = closes[-2] if len(closes) >= 2 else None
+    change_pct = round((price / prev_close - 1) * 100, 2) if prev_close else None
+    # 코드로 조회한 경우에도 헤더에 종목명이 보이게 한다.
+    display_name = stock_name if str(stock_name).strip() != code else resolve_stock_name(code, stock_name)
     base_date = df["date"].iloc[-1].strftime("%Y-%m-%d")
 
     ma5 = None if pd.isna(df["MA5"].iloc[-1]) else float(df["MA5"].iloc[-1])
@@ -1687,15 +1819,57 @@ def build_report(stock_name):
 
     # ---------- 한 줄 요약 · 사람용 리포트 ----------
     cur = _fmt_price(price, currency)
-    one_line = (f"{grade}({grade_label}) — {ma_order}, RSI {rsi14 if rsi14 is not None else '-'}, "
-                f"매집비 {acc_ratio if acc_ratio is not None else '-'}%, 최대 매물대 "
-                + (f"{_fmt_price(poc, currency)} (현재가 대비 {poc_dist:+.1f}% · {poc_zone_label})"
-                   if poc is not None and poc_dist is not None else "계산 불가"))
+    # 상단 요약은 고정 항목 나열이 아니라, 종합점수를 실제로 움직인 기여도 Top 3로 쓴다.
+    _contrib_src = {
+        "축별해석": axes,
+        "지표": {"매집비_pct": acc_ratio, "RSI14": rsi14, "ROC5_pct": roc5,
+                 "ROC20_pct": roc20, "이평선배열": ma_order},
+        "수급": {"20일": (inv_summary.get("20일") if kr and supply_available else None)},
+    }
+    contributions = _axis_contributions(_contrib_src)
+    top_factors = contributions[:3]
+    factor_text = " · ".join(
+        f"{c['축']} {c['수치']}({c['판정'] or c['해석']}, 기여 {c['기여도']:+.1f}점)"
+        for c in top_factors)
+    one_line = f"{grade}({grade_label}) {total_score}점 — 점수를 움직인 요인: {factor_text}"
+
+    # 등급 구간과 다음 등급까지 남은 점수
+    grade_bands = [{"하한": cut, "등급": g, "한글": lbl} for cut, g, lbl in GRADE_TABLE]
+    next_grade = None
+    for cut, g, lbl in reversed(GRADE_TABLE):
+        if total_score < cut:
+            next_grade = {"등급": g, "한글": lbl, "필요점수": round(cut - total_score, 2)}
+            break
+
+    # 자체 등급과 증권사 컨센서스가 충돌하면 이유를 한 줄로 설명한다.
+    consensus_note = None
+    _cons = (research or {}).get("컨센서스") or {}
+    _avg_target = _cons.get("평균_목표주가")
+    _target_gap = _cons.get("평균_괴리율_pct")
+    if _target_gap is None and _avg_target and price:
+        _target_gap = round((_avg_target / price - 1) * 100, 2)
+    if _target_gap is not None:
+        if total_score < 45 and _target_gap > 5:
+            consensus_note = (f"자체 등급은 {grade}({grade_label})로 약세지만 증권사 평균 목표주가는 현재가보다 "
+                              f"{_target_gap:+.1f}% 높습니다. 자체 등급은 최근 시세·수급의 단기 기술 지표 기준이고, "
+                              "목표주가는 실적 전망 기준이라 시계가 다릅니다.")
+        elif total_score >= 62 and _target_gap < -5:
+            consensus_note = (f"자체 등급은 {grade}({grade_label})로 강세지만 증권사 평균 목표주가는 현재가보다 "
+                              f"{_target_gap:+.1f}% 낮습니다. 단기 기술 지표는 강해도 실적 전망 기준으로는 "
+                              "이미 목표가에 도달한 구간으로 볼 수 있습니다.")
+        else:
+            consensus_note = (f"자체 등급 {grade}({grade_label})와 증권사 평균 목표주가 괴리율 "
+                              f"{_target_gap:+.1f}%가 크게 충돌하지 않습니다.")
 
     lines = []
-    lines.append(f"[{stock_name}({code}) 종합 매수·매도 리포트]")
-    lines.append(f"기준일 {base_date} · 현재가 {cur} · 데이터 {len(df)}거래일")
-    lines.append(f"종합등급 {grade}({grade_label}) · 종합점수 {total_score}/100")
+    lines.append(f"[{display_name}({code}) 종합 매수·매도 리포트]")
+    lines.append(f"기준일 {base_date} · 현재가 {cur}"
+                 + (f" (전일 대비 {change_pct:+.2f}%)" if change_pct is not None else "")
+                 + f" · 데이터 {len(df)}거래일")
+    lines.append(f"종합등급 {grade}({grade_label}) · 종합점수 {total_score}/100"
+                 + (f" · 다음 등급 {next_grade['등급']}({next_grade['한글']})까지 {next_grade['필요점수']}점"
+                    if next_grade else " · 최고 등급 구간"))
+    lines.append(f"점수를 움직인 요인 Top 3: {factor_text}")
     lines.append("")
     lines.append(f"1) 매집비·핵심 매물대 — {axes['1_매집비_매물대']['판정']} (축점수 "
                  f"{axes['1_매집비_매물대']['점수']})")
@@ -1762,6 +1936,8 @@ def build_report(stock_name):
                      + (f" · 애널리스트 {r_cons.get('애널리스트수')}명" if r_cons.get("애널리스트수") else ""))
     elif research and research.get("비고"):
         lines.append(f"증권사 리포트·컨센서스: {research['비고']}")
+    if consensus_note:
+        lines.append(f"컨센서스와의 관계: {consensus_note}")
     lines.append("")
     lines.append(f"종합해석: {total_score}/100 → {grade}({grade_label}). "
                  f"가중치 매집 25 · 수급 25 · 모멘텀 20 · RSI 15 · 이평선 15"
@@ -1770,16 +1946,24 @@ def build_report(stock_name):
     summary_report = "\n".join(lines)
 
     payload = {
-        "종목명": stock_name,
+        "종목명": display_name,
         "종목코드": code,
         "시장": "KR" if kr else "US",
         "통화": currency,
         "기준일": base_date,
         "현재가": round(price, 2),
+        "전일종가": round(prev_close, 2) if prev_close else None,
+        "전일대비_pct": change_pct,
         "데이터일수": int(len(df)),
         "종합등급": grade,
         "종합등급_한글": grade_label,
         "종합점수": total_score,
+        "등급구간": grade_bands,
+        "다음등급": next_grade,
+        "점수기여도": contributions,
+        "점수정의": SCORE_DEFINITIONS,
+        "컨센서스_해설": consensus_note,
+        "면책": "과거 시세·수급 기반 기술적 계산이며 투자자문이 아닙니다. 조회 전용(주문·매매 기능 없음).",
         "한줄요약": one_line,
         "축별점수": {k: {"점수": v["점수"], "판정": v["판정"], "가중치_pct": v["가중치_pct"]}
                   for k, v in axes.items()},
@@ -1842,7 +2026,7 @@ def build_report(stock_name):
 # ==========================
 @app.route("/api", methods=["GET"])
 def api_index_endpoint():
-    return jsonify({
+    data = {
         "name": "QuantumX PRO API",
         "mode": "조회 전용 (주문/매매 기능 없음)",
         "endpoints": {
@@ -1850,11 +2034,36 @@ def api_index_endpoint():
             "GET /report/{stock_name}": "같은 리포트를 GET으로 조회 (예: /report/삼성전자)",
             "GET /research/{stock_name}": "증권사 리포트(국내) / 애널리스트 컨센서스(미국)만 조회",
             "POST /quantumx": "종목 분석: 매집점수·상승확률·매매신호",
-            "GET /recommend": "추천 종목 TOP3",
+            "GET /recommend": "추천 종목 TOP3 (후보 6종목 중 종합점수 순, 근거·리스크 포함)",
             "GET /search?q=": "종목명·티커 검색(국내+해외, 최대 10건) → code·name·typeName",
             "POST /investor": "KIS 기관/외국인 수급",
         },
-    })
+        "점수정의": SCORE_DEFINITIONS,
+    }
+    # 브라우저로 열면 사람이 읽는 안내 페이지를, API 클라이언트에는 JSON을 준다.
+    if request.args.get("format") != "json" and "text/html" in (request.headers.get("Accept") or ""):
+        rows = "".join(
+            f"<tr><td><code>{html_mod.escape(k)}</code></td><td>{html_mod.escape(v)}</td></tr>"
+            for k, v in data["endpoints"].items())
+        defs = "".join(
+            f"<p><b>{html_mod.escape(k)}</b><br>{html_mod.escape(v)}</p>"
+            for k, v in SCORE_DEFINITIONS.items())
+        page = f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuantumX PRO API 안내</title>
+<style>body{{font-family:-apple-system,'Malgun Gothic',sans-serif;background:#0a0d13;color:#e8eef8;
+max-width:760px;margin:0 auto;padding:24px 16px;line-height:1.55}}
+table{{width:100%;border-collapse:collapse;font-size:14px}}
+td{{border-bottom:1px solid #243044;padding:9px 6px;vertical-align:top}}
+code{{color:#8fb6ff;white-space:nowrap}}a{{color:#8fb6ff}}.dim{{color:#9aa8bd;font-size:13px}}</style>
+</head><body><h1>QuantumX PRO API 안내</h1>
+<p class="dim">조회 전용입니다. 주문·매매 기능은 없습니다. JSON으로 받으려면
+<a href="/api?format=json">/api?format=json</a> 을 여세요.</p>
+<table>{rows}</table><h2>점수 정의</h2>{defs}
+<p class="dim">과거 시세·수급 기반 기술적 계산이며 투자자문이 아닙니다.</p>
+</body></html>"""
+        return page, 200, {"Content-Type": "text/html; charset=utf-8"}
+    return jsonify(data)
 
 
 @app.route("/", methods=["GET"])
@@ -1899,12 +2108,18 @@ def quantumx_endpoint():
                         "종목코드": code,
                         "원인": f"확보된 거래일이 {len(df)}일뿐이라 20일선을 계산할 수 없습니다."}), 503
 
+    closes = [float(x) for x in df["close"].tolist()]
+    change_pct = (round((closes[-1] / closes[-2] - 1) * 100, 2)
+                  if len(closes) >= 2 and closes[-2] else None)
     result = {
-        "종목명": stock,
+        "종목명": stock if stock != code else resolve_stock_name(code, stock),
         "종목코드": code,
+        "전일대비_pct": change_pct,
         "매집점수": calculate_accumulation_score(df),
         "상승확률": predict_rise_probability(df),
+        "상승확률_단위": "%",
         "매매신호": get_signal(df),
+        "점수정의": SCORE_DEFINITIONS,
     }
     result.update(summarize(df))
     return jsonify(result)
